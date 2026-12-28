@@ -181,6 +181,11 @@ async function refresh() {
                         </span>
                         <span>Сигнал</span>
                       </button>
+                      ${(p.usb_id || '').startsWith('2c7c:') ? `
+                      <button class="signal-btn" title="Проверить температуру"
+                        onclick="checkTemp(${p.number})">
+                        🌡 <span id="temp-${p.number}">${tempText(p.number)}</span>
+                      </button>` : ''}
                       <div class="signal-info" id="signal-${p.number}">
                         ${renderSignal(signalResults[p.number])}
                       </div>
@@ -373,6 +378,36 @@ async function checkSignal(port) {
             `.signal-btn[onclick="checkSignal(${port})"]`
         );
         if (button) button.disabled = false;
+    }
+}
+
+const tempResults = {};
+
+function tempText(port) {
+    const r = tempResults[port];
+    return r && r.id === simDevices[port]?.identity ? r.text : '—';
+}
+
+async function checkTemp(port) {
+    const id = simDevices[port]?.identity;
+    const show = text => {
+        tempResults[port] = {id, text};
+        const el = document.getElementById('temp-' + port);
+        if (el) el.textContent = tempText(port);
+    };
+    show('...');
+    try {
+        const res = await fetch('/api/check-temp', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({port})
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error);
+        show(data.temp + ' °C');
+    } catch (e) {
+        show('ошибка');
+        alert(e.message);
     }
 }
 
@@ -1199,6 +1234,43 @@ def api_check_signal():
         app.logger.warning("Ошибка проверки сигнала: %s", exc)
         return jsonify(ok=False, error=str(exc)), 500
 
+    finally:
+        signal_check_lock.release()
+
+# MODEM_TEMP_V1
+@app.route("/api/check-temp", methods=["POST"])
+def api_check_temp():
+    port = (request.get_json(silent=True) or {}).get("port")
+    found = next((x for h in discover() for x in h["ports"]
+                  if x["number"] == port and x["modem"]), None)
+    if not found or not found["usb_id"].startswith("2c7c:"):
+        return jsonify(ok=False, error="Модем Quectel не найден"), 404
+    if not signal_check_lock.acquire(blocking=False):
+        return jsonify(ok=False, error="Модем занят, повторите"), 409
+    try:
+        ttys = [(str(e.resolve()), e.name)
+                for e in Path("/sys/class/tty").glob("ttyUSB*")]
+        ttys = [t for t in ttys if found["usb_path"] + ":" in t[0]]
+        # интерфейс 1.2 у Quectel обычно AT-порт
+        ttys.sort(key=lambda t: (":1.2/" not in t[0], t[1]))
+        for _, name in ttys:
+            with serial.Serial("/dev/" + name, 115200,
+                               timeout=1, write_timeout=1) as ser:
+                ser.reset_input_buffer()
+                ser.write(b"AT+QTEMP\r")
+                answer = ser.read(2048).decode(errors="replace")
+            values = []
+            for line in answer.splitlines():
+                if line.startswith("+QTEMP:"):
+                    data = line.split(":", 1)[1].replace('"', "")
+                    values += [int(v) for v in
+                               re.findall(r"(?:^|,)\s*(-?\d+)(?=\s*(?:,|$))", data)]
+            values = [v for v in values if -40 <= v <= 125]
+            if values:
+                return jsonify(ok=True, temp=max(values))
+        return jsonify(ok=False, error="Нет ответа на AT+QTEMP"), 500
+    except Exception as exc:
+        return jsonify(ok=False, error=str(exc)), 500
     finally:
         signal_check_lock.release()
 
